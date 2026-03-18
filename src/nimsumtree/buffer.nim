@@ -581,8 +581,38 @@ func cmp*(a, b: Anchor, buffer: BufferSnapshot): int =
     return cmp(a.offset, b.offset)
   return cmp(a.bias, b.bias)
 
+proc isValid*[T](a: Patch[T]): bool =
+  var oldStart = T.default
+  var newStart = T.default
+
+  for i, edit in a.edits:
+    if edit.old.a > edit.old.b:
+      return false
+    if edit.new.a > edit.new.b:
+      return false
+
+    if edit.old.a < oldStart:
+      # debugEcho &"[{i}]: edit.old.a < oldStart: {edit.old.a} < {oldStart}"
+      return false
+    if edit.new.a < newStart:
+      # debugEcho &"[{i}]: edit.new.a < newStart: {edit.new.a} < {newStart}"
+      return false
+
+    let oldCatchup: T = edit.old.a - oldStart
+    let newCatchup: T = edit.new.a - newStart
+    if oldCatchup != newCatchup:
+      # debugEcho &"[{i}]: oldCatchup != newCatchup: {oldCatchup} != {newCatchup}"
+      return false
+
+    oldStart = edit.old.b
+    newStart = edit.new.b
+
+  return true
+
 func initEdit*[D](old, new: Range[D]): Edit[D] = Edit[D](old: old, new: new)
-func initPatch*[D](edits: openArray[Edit[D]]): Patch[D] = Patch[D](edits: @edits)
+func initPatch*[D](edits: openArray[Edit[D]]): Patch[D] =
+  result = Patch[D](edits: @edits)
+  assert result.isValid
 
 func isEmpty*[D](self: Edit[D]): bool =
   self.old.len == D.default and self.new.len == D.default
@@ -638,7 +668,10 @@ func compose*[D](self: Patch[D], newEdits: openArray[Edit[D]]): Patch[D] =
   var newStart = D.default
   var oldEdit = Edit[D]()
   var newEdit = Edit[D]()
-  result = Patch[D]()
+  result = Patch[D](edits: newSeqOfCap[Edit[D]](self.edits.len + newEdits.len))
+
+  template ensure(cond: untyped): untyped =
+    assert cond
 
   template hasOldEdit: bool = oldEditsIndex < self.edits.len
   template hasNewEdit: bool = newEditsIndex < newEdits.len
@@ -662,11 +695,14 @@ func compose*[D](self: Patch[D], newEdits: openArray[Edit[D]]): Patch[D] =
     # Push the old edit if its new end is before the new edit's old start.
     if hasOldEdit():
       if not hasNewEdit() or oldEdit.new.b < newEdit.old.a:
-        let catchup = oldEdit.old.a - oldStart
+        ensure oldEdit.old.a >= oldStart
+        let catchup = (oldEdit.old.a - oldStart).D
         oldStart += catchup
         newStart += catchup
         let oldEnd = oldStart + oldEdit.old.len
         let newEnd = newStart + oldEdit.new.len
+        ensure oldStart <= oldEnd
+        ensure newStart <= newEnd
         result.add(Edit[D](old: oldStart...oldEnd, new: newStart...newEnd))
         oldStart = oldEnd
         newStart = newEnd
@@ -676,11 +712,14 @@ func compose*[D](self: Patch[D], newEdits: openArray[Edit[D]]): Patch[D] =
     # Push the new edit if its old end is before the old edit's new start.
     if hasNewEdit():
       if not hasOldEdit() or newEdit.old.b < oldEdit.new.a:
-        let catchup = newEdit.new.a - newStart
-        oldStart += catchup
-        newStart += catchup
+        ensure newEdit.new.a >= newStart
+        let catchup = (newEdit.new.a - newStart).D
+        oldStart += catchup.D
+        newStart += catchup.D
         let oldEnd = oldStart + newEdit.old.len
         let newEnd = newStart + newEdit.new.len
+        ensure oldStart <= oldEnd
+        ensure newStart <= newEnd
         result.add(Edit[D](old: oldStart...oldEnd, new: newStart...newEnd))
         oldStart = oldEnd
         newStart = newEnd
@@ -690,12 +729,16 @@ func compose*[D](self: Patch[D], newEdits: openArray[Edit[D]]): Patch[D] =
     # If we still have edits by this point then they must intersect, so we compose them.
     if hasOldEdit() and hasNewEdit():
       if oldEdit.new.a < newEdit.old.a:
-        let catchup = oldEdit.old.a - oldStart
+        ensure oldEdit.old.a >= oldStart
+        let catchup = (oldEdit.old.a - oldStart).D
         oldStart += catchup
         newStart += catchup
-        let overshoot = newEdit.old.a - oldEdit.new.a
+        ensure newEdit.old.a >= oldEdit.new.a
+        let overshoot = (newEdit.old.a - oldEdit.new.a).D
         let oldEnd = min(oldStart + overshoot, oldEdit.old.b)
         let newEnd = newStart + overshoot
+        ensure oldStart <= oldEnd
+        ensure newStart <= newEnd
         result.add(Edit[D](old: oldStart...oldEnd, new: newStart...newEnd))
         oldEdit.old.a = oldEnd
         oldEdit.new.a += overshoot
@@ -703,21 +746,29 @@ func compose*[D](self: Patch[D], newEdits: openArray[Edit[D]]): Patch[D] =
         newStart = newEnd
 
       else:
-        let catchup = newEdit.new.a - newStart
+        ensure newEdit.new.a >= newStart
+        let catchup = (newEdit.new.a - newStart).D
         oldStart += catchup
         newStart += catchup
-        let overshoot = oldEdit.new.a - newEdit.old.a
+        ensure oldEdit.new.a >= newEdit.old.a
+        let overshoot = (oldEdit.new.a - newEdit.old.a).D
         let oldEnd = oldStart + overshoot
         let newEnd = min(newStart + overshoot, newEdit.new.b)
+        ensure oldStart <= oldEnd
+        ensure newStart <= newEnd
         result.add(Edit[D](old: oldStart...oldEnd, new: newStart...newEnd))
         newEdit.old.a += overshoot
         newEdit.new.a = newEnd
         oldStart = oldEnd
         newStart = newEnd
+        newEdit.old.b = max(newEdit.old.a, newEdit.old.b)
+        newEdit.new.b = max(newEdit.new.a, newEdit.new.b)
 
       if oldEdit.new.b > newEdit.old.b:
         let oldEnd = oldStart + min(oldEdit.old.len, newEdit.old.len)
         let newEnd = newStart + newEdit.new.len
+        ensure oldStart <= oldEnd
+        ensure newStart <= newEnd
         result.add(Edit[D](old: oldStart...oldEnd, new: newStart...newEnd))
         oldEdit.old.a = oldEnd
         oldEdit.new.a = newEdit.old.b
@@ -728,12 +779,16 @@ func compose*[D](self: Patch[D], newEdits: openArray[Edit[D]]): Patch[D] =
       else:
         let oldEnd = oldStart + oldEdit.old.len
         let newEnd = newStart + min(oldEdit.new.len, newEdit.new.len)
+        ensure oldStart <= oldEnd
+        ensure newStart <= newEnd
         result.add(Edit[D](old: oldStart...oldEnd, new: newStart...newEnd))
         newEdit.old.a = oldEdit.new.b
         newEdit.new.a = newEnd
         oldStart = oldEnd
         newStart = newEnd
         nextOldEdit()
+        newEdit.old.b = max(newEdit.old.a, newEdit.old.b)
+        newEdit.new.b = max(newEdit.new.a, newEdit.new.b)
 
     else:
       break

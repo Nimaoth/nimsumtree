@@ -116,7 +116,7 @@ func init*(_: typedesc[Point], row, column: uint32): Point {.inline.} =
   Point(row: row, column: column)
 
 func point*(row, column: int): Point {.inline.} =
-  Point(row: row.uint32, column: column.uint32)
+  Point(row: row.clamp(0, uint32.high.int).uint32, column: column.clamp(0, uint32.high.int).uint32)
 
 func point*(row, column: uint32): Point {.inline.} =
   Point(row: row, column: column)

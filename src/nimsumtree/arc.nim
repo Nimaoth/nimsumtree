@@ -79,7 +79,8 @@ proc `=copy`*[T](a: var Arc[T], b: Arc[T]) =
   if a.data == b.data:
     return
 
-  discard b.data[].count.fetchAdd(1, moRelaxed)
+  if b.data != nil:
+    discard b.data[].count.fetchAdd(1, moRelaxed)
 
   destroyImpl(a.addr)
   `=wasMoved`(a)

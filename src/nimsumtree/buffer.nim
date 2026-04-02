@@ -1,4 +1,4 @@
-import std/[strutils, sequtils, strformat, tables, sets, sugar, algorithm]
+import std/[strutils, sequtils, strformat, tables, sets, sugar, algorithm, times]
 import clock
 
 import nimsumtree/[sumtree, rope, clone]
@@ -47,6 +47,7 @@ type
     id*: TransactionId
     editIds*: seq[Lamport]
     start: Global
+    timestampUnix*: int64
 
   InsertionSlice* = object
     insertionId: Lamport
@@ -300,9 +301,19 @@ type
     baseText*: Rope
     operations*: Table[Lamport, Operation]
     insertionSlices: Table[Lamport, seq[InsertionSlice]]
-    undoStack*: seq[HistoryEntry]
-    redoStack*: seq[HistoryEntry]
+    undoTree*: UndoTree
     versions*: seq[Global]
+
+  UndoTreeNode* = object
+    transaction*: Transaction
+    parent*: int32
+    firstChild*: int32
+    nextSibling*: int32
+    activeChild*: int32
+
+  UndoTree* = object
+    nodes*: seq[UndoTreeNode]
+    current*: int32
 
   BufferSnapshot* = object
     replicaId*: ReplicaId
@@ -321,6 +332,10 @@ type
     deferredOps: seq[Operation]
     deferredReplicas: HashSet[ReplicaId]
     patches*: seq[tuple[editId: Lamport, patch: Patch[uint32]]]
+    currentTransaction*: Transaction
+    onEditTransaction*: proc(buffer: Buffer, transaction: Transaction) {.gcsafe, raises: [].}
+    onUndoTransaction*: proc(buffer: Buffer, transaction: Transaction) {.gcsafe, raises: [].}
+    onRedoTransaction*: proc(buffer: Buffer, transaction: Transaction) {.gcsafe, raises: [].}
 
 proc `=copy`*(a: var EditOperation, b: EditOperation) {.error.}
 proc `=dup`*(a: EditOperation): EditOperation {.error.}
@@ -354,7 +369,7 @@ proc clone*(a: Operation): Operation =
   of OperationKind.Edit: Operation(kind: OperationKind.Edit, edit: a.edit.clone())
   of OperationKind.Undo: Operation(kind: OperationKind.Undo, undo: a.undo)
 
-proc edit*[D, S](self: var Buffer, edits: openArray[tuple[range: Range[D], text: S]]): Operation
+proc edit*[D, S](self: var Buffer, edits: openArray[tuple[range: Range[D], text: S]]): tuple[transaction: TransactionId, op: Operation]
 func wasVisible(self: Fragment, version: Global, undoMap: UndoMap): bool
 
 func `$`*(self: Fragment): string = &"I({self.timestamp}:{self.loc}, {self.insertionOffset}, visible: {self.visible}, {self.len}, deletions: {self.deletions})"
@@ -495,9 +510,9 @@ func summaryForAnchor(self: BufferSnapshot, D: typedesc, anchor: Anchor, resolve
   if cursor.item.isSome:
     let insertion {.cursor.} = cursor.item.get[]
     if insertion.timestamp != anchor.timestamp:
-      {.cast(noSideEffect).}:
-        writeStackTrace()
-      debugEcho &"{insertion.timestamp} != {anchor.timestamp}"
+      # {.cast(noSideEffect).}:
+      #   writeStackTrace()
+      # debugEcho &"{insertion.timestamp} != {anchor.timestamp}"
       return D.none
     assert insertion.timestamp == anchor.timestamp
     var fragmentCursor = self.fragments.initCursor (Option[Locator], int)
@@ -925,10 +940,26 @@ func initFragment*(timestamp: Lamport, len: int, insertionOffset: int, loc: Loca
 func new*(_: typedesc[UndoMap]): UndoMap = UndoMap(tree: SumTree[UndoMapEntry].new())
 func clone*(self: UndoMap): UndoMap = UndoMap(tree: self.tree.clone())
 
-proc initHistory*(baseText: sink Rope): History =
-  History(
-    baseText: baseText
+proc initUndoTree*(tree: var UndoTree) =
+  tree.nodes = @[]
+  tree.current = -1
+  var root = UndoTreeNode(
+    parent: -1,
+    firstChild: -1,
+    nextSibling: -1
   )
+  tree.nodes.add(root)
+  tree.current = 0
+
+proc initHistory*(baseText: sink Rope): History =
+  var undoTree: UndoTree
+  undoTree.initUndoTree()
+  History(
+    baseText: baseText,
+    undoTree: undoTree
+  )
+
+proc startTransaction*(self: var Buffer): TransactionId
 
 proc initBuffer*(replicaId: ReplicaId, content: sink Rope, remoteId: BufferId = 1.BufferId): Buffer =
   let history = initHistory(content)
@@ -973,6 +1004,7 @@ proc initBuffer*(replicaId: ReplicaId, content: sink Rope, remoteId: BufferId = 
     deferredReplicas: initHashSet[ReplicaId](),
     timestamp: timestamp,
   )
+  discard result.startTransaction()
 
 proc initBuffer*(replicaId: ReplicaId = 0.ReplicaId, content: string = "", remoteId: BufferId = 1.BufferId): Buffer =
   return initBuffer(replicaId, Rope.new(content), remoteId)
@@ -1541,7 +1573,165 @@ proc applyUndo(self: var Buffer, undo: UndoOperation): bool =
 
   return true
 
-proc undoOrRedo(self: var Buffer, transaction: Transaction): Option[Operation] =
+proc push(self: var History, op: sink Operation) =
+  self.operations[op.timestamp] = op
+
+proc addEditNode*(tree: var UndoTree, transaction: sink Transaction): int32 =
+  let newNode = UndoTreeNode(
+    transaction: transaction,
+    parent: tree.current,
+    firstChild: -1,
+    nextSibling: -1
+  )
+  let newIndex = tree.nodes.len.int32
+  tree.nodes.add(newNode)
+
+  if tree.current >= 0:
+    var parentIndex = tree.current
+    if tree.nodes[parentIndex].firstChild == -1:
+      tree.nodes[parentIndex].firstChild = newIndex
+    else:
+      var sibling = tree.nodes[parentIndex].firstChild
+      while tree.nodes[sibling].nextSibling != -1:
+        sibling = tree.nodes[sibling].nextSibling
+      tree.nodes[sibling].nextSibling = newIndex
+
+    var childIndex = newIndex
+    while parentIndex != -1:
+      tree.nodes[parentIndex].activeChild = childIndex
+      childIndex = parentIndex
+      parentIndex = tree.nodes[childIndex].parent
+
+  tree.current = newIndex
+  return newIndex
+
+proc undo*(tree: var UndoTree): int32 =
+  if tree.current <= 0:
+    return -1
+  tree.current = tree.nodes[tree.current].parent
+  return tree.current
+
+proc redo*(tree: var UndoTree, transactionId: TransactionId): int32 =
+  if tree.current < 0:
+    return -1
+  var child = tree.nodes[tree.current].firstChild
+  while child != -1:
+    if tree.nodes[child].transaction.id == transactionId:
+      tree.current = child
+      return tree.current
+    child = tree.nodes[child].nextSibling
+  return -1
+
+proc canUndo*(tree: UndoTree): bool = tree.current > 0
+proc canRedo*(tree: UndoTree): bool = tree.current >= 0 and tree.nodes[tree.current].firstChild != -1
+
+proc endTransaction*(self: var Buffer): Option[ptr UndoTreeNode] =
+  if self.currentTransaction.editIds.len == 0:
+    return none(ptr UndoTreeNode)
+  else:
+    if self.currentTransaction.timestampUnix == 0:
+        self.currentTransaction.timestampUnix = getTime().toUnix().int64
+    var t = Transaction(
+      id: self.timestamp,
+      start: self.snapshot.version,
+      editIds: @[],
+    )
+    swap(t, self.currentTransaction)
+    discard self.history.undoTree.addEditNode(t.ensureMove)
+    result = self.history.undoTree.nodes[self.history.undoTree.current].addr.some
+
+    if self.onEditTransaction != nil:
+      self.onEditTransaction(self, result.get.transaction)
+
+proc startTransaction*(self: var Buffer): TransactionId =
+  if self.currentTransaction.editIds.len == 0 and self.currentTransaction.id != TransactionId.default:
+    return self.currentTransaction.id
+  discard self.endTransaction()
+  self.currentTransaction.id = self.timestamp
+  self.currentTransaction.start = self.snapshot.version
+  return self.currentTransaction.id
+
+proc edit*[D, S](self: var Buffer, edits: openArray[tuple[range: Range[D], text: S]]): tuple[transaction: TransactionId, op: Operation] =
+  defer:
+    self.history.versions.add self.snapshot.version
+
+  if self.timestamp.value == 0:
+    discard self.timestamp.tick()
+  let timestamp = self.timestamp.tick()
+  var operation = Operation(kind: OperationKind.Edit, edit: self.applyLocal(edits, timestamp))
+  self.history.push(operation.clone())
+  self.currentTransaction.editIds.add(operation.edit.timestamp)
+  self.snapshot.version.observe(timestamp)
+  let transactionId = self.currentTransaction.id
+  (transactionId, operation)
+
+proc hasMoreThanOneChild*(tree: UndoTree, nodeIdx: int32): bool =
+  if nodeIdx <= 0:
+    return false
+  let node = tree.nodes[nodeIdx]
+  var firstChild = node.firstChild
+  if firstChild == -1:
+    return false
+  var count = 0
+  while firstChild != -1:
+    inc count
+    if count > 1:
+      return true
+    firstChild = tree.nodes[firstChild].nextSibling
+  return false
+
+proc findDirectPreviousSibling*(tree: UndoTree, nodeIdx: int32): int32 =
+  if nodeIdx <= 0:
+    return -1
+  let node = tree.nodes[nodeIdx]
+  if node.parent < 0:
+    return -1
+  let parent = tree.nodes[node.parent]
+  var sibling = parent.firstChild
+  while sibling != -1:
+    if tree.nodes[sibling].nextSibling == nodeIdx:
+      return sibling
+    sibling = tree.nodes[sibling].nextSibling
+  return -1
+
+proc findPreviousSiblingRecursive*(tree: UndoTree, startIdx: int32): tuple[siblingIdx: int32, undoCount: int] =
+  var currentIdx = startIdx
+  var undoCount = 1
+  while currentIdx > 0:
+    let prevSibling = findDirectPreviousSibling(tree, currentIdx)
+    if prevSibling != -1:
+      return (prevSibling, undoCount)
+    let node = tree.nodes[currentIdx]
+    if node.parent <= 0:
+      break
+    currentIdx = node.parent
+    inc undoCount
+  return (-1, 0)
+
+proc findDirectNextSibling*(tree: UndoTree, nodeIdx: int32): int32 =
+  if nodeIdx <= 0:
+    return -1
+  let node = tree.nodes[nodeIdx]
+  return node.nextSibling
+
+proc findNextSiblingRecursive*(tree: UndoTree, startIdx: int32): tuple[siblingIdx: int32, undoCount: int] =
+  var currentIdx = startIdx
+  var undoCount = 1
+  while currentIdx > 0:
+    let nextSibling = findDirectNextSibling(tree, currentIdx)
+    if nextSibling != -1:
+      return (nextSibling, undoCount)
+    let node = tree.nodes[currentIdx]
+    if node.parent <= 0:
+      break
+    currentIdx = node.parent
+    inc undoCount
+  return (-1, 0)
+
+proc undoOrRedo*(self: var Buffer, transaction: Transaction): Option[tuple[transactionId: TransactionId, op: Operation]] =
+  defer:
+    self.history.versions.add self.snapshot.version
+
   var counts = initTable[Lamport, uint32]()
   for editId in transaction.editIds:
     counts[editId] = self.snapshot.undoMap.undoCount(editId) + 1
@@ -1552,97 +1742,109 @@ proc undoOrRedo(self: var Buffer, transaction: Transaction): Option[Operation] =
     counts: counts
   )
   if not self.applyUndo(undo):
-    return Operation.none
+    return
 
   self.snapshot.version.observe(undo.timestamp)
 
-  Operation(kind: Undo, undo: undo.move).some
+  return (transaction.id, Operation(kind: Undo, undo: undo.move)).some
 
-proc push(self: var History, op: sink Operation) =
-  self.operations[op.timestamp] = op
+proc redo*(self: var Buffer, transactionId: Option[TransactionId] = TransactionId.none): Option[tuple[transactionId: TransactionId, op: Operation]] =
+  let currentIdx = self.history.undoTree.current
+  if currentIdx >= 0:
+    discard self.endTransaction()
+    var targetChild = self.history.undoTree.nodes[currentIdx].activeChild
+    if transactionId.isSome:
+      var currentChild = self.history.undoTree.nodes[currentIdx].firstChild
+      while currentChild > 0:
+        if self.history.undoTree.nodes[currentChild].transaction.id == transactionId.get:
+          targetChild = currentChild
+          break
+        let nextSibling = self.history.undoTree.nodes[currentChild].nextSibling
+        if nextSibling > 0:
+          currentChild = nextSibling
+        else:
+          return
 
-proc pushUndo(self: var History, edit: sink EditOperation) =
-  assert self.undoStack.len > 0
-  self.undoStack[^1].transaction.editIds.add(edit.timestamp)
-
-proc startTransaction(self: var History, start: Global, clock: var Lamport): Option[TransactionId] =
-  let id = clock.tick()
-  self.undoStack.add HistoryEntry(
-    transaction: Transaction(
-      id: id,
-      start: start,
-      editIds: @[],
-    )
-  )
-
-proc endTransaction(self: var History): Option[ptr HistoryEntry] =
-  assert self.undoStack.len > 0
-  if self.undoStack[^1].transaction.editIds.len == 0:
-    discard self.undoStack.pop()
-    return none(ptr HistoryEntry)
-  else:
-    self.redoStack.setLen(0)
-    return self.undoStack[^1].addr.some
-
-proc startTransaction(self: var Buffer): Option[TransactionId] =
-  self.history.startTransaction(self.snapshot.version, self.timestamp)
-
-proc endTransaction(self: var Buffer): Option[ptr HistoryEntry] =
-  self.history.endTransaction()
-
-proc edit*[D, S](self: var Buffer, edits: openArray[tuple[range: Range[D], text: S]]): Operation =
-  defer:
-    self.history.versions.add self.snapshot.version
-
-  discard self.startTransaction()
-  if self.timestamp.value == 0:
-    discard self.timestamp.tick()
-  let timestamp = self.timestamp.tick()
-  var operation = Operation(kind: OperationKind.Edit, edit: self.applyLocal(edits, timestamp))
-  self.history.push(operation.clone())
-  self.history.pushUndo(operation.edit.clone())
-  self.snapshot.version.observe(timestamp)
-  discard self.endTransaction()
-  operation
-
-proc undo*(self: var Buffer, op: Lamport): Operation =
-  defer:
-    self.history.versions.add self.snapshot.version
-
-  var counts = initTable[Lamport, uint32]()
-  counts[op] = self.snapshot.undoMap.undoCount(op) + 1
-
-  var undo = UndoOperation(
-    timestamp: self.timestamp.tick(),
-    version: self.snapshot.version,
-    counts: counts
-  )
-  discard self.applyUndo(undo)
-  self.snapshot.version.observe(undo.timestamp)
-
-  Operation(kind: Undo, undo: undo.move)
-
-proc redo*(self: var Buffer): Option[tuple[transactionId: TransactionId, op: Operation]] =
-  defer:
-    self.history.versions.add self.snapshot.version
-
-  if self.history.redoStack.len > 0:
-    let entry = self.history.redoStack.pop
-    self.history.undoStack.add(entry)
-    var op = self.undoOrRedo(entry.transaction)
-    if op.isSome:
-      return (entry.transaction.id, op.get.move).some
+    if targetChild > 0:
+      let node = self.history.undoTree.nodes[targetChild]
+      result = self.undoOrRedo(node.transaction)
+      if result.isSome:
+        self.history.undoTree.current = targetChild
+        if self.onRedoTransaction != nil:
+          self.onRedoTransaction(self, node.transaction)
 
 proc undo*(self: var Buffer): Option[tuple[transactionId: TransactionId, op: Operation]] =
-  defer:
-    self.history.versions.add self.snapshot.version
+  let currentIdx = self.history.undoTree.current
+  if currentIdx > 0:
+    discard self.endTransaction()
+    let node = self.history.undoTree.nodes[currentIdx]
+    result = self.undoOrRedo(node.transaction)
+    if result.isSome:
+      discard self.history.undoTree.undo()
+      if self.onUndoTransaction != nil:
+        self.onUndoTransaction(self, node.transaction)
 
-  if self.history.undoStack.len > 0:
-    let entry = self.history.undoStack.pop
-    self.history.redoStack.add(entry)
-    var op = self.undoOrRedo(entry.transaction)
-    if op.isSome:
-      return (entry.transaction.id, op.get.move).some
+proc switchUndoBranch*(self: var Buffer, targetNode: int32): Option[tuple[lastTransaction: TransactionId, wasRedo: bool, ops: seq[Operation]]] =
+  discard self.endTransaction()
+  let tree = self.history.undoTree.addr
+  if tree.current < 0 or targetNode notin 0..tree.nodes.high:
+    return
+
+  var currentPath: seq[int32] = @[]
+  var currentIdx = tree.current
+  while currentIdx >= 0:
+    currentPath.add currentIdx
+    currentIdx = tree.nodes[currentIdx].parent
+
+  var targetPath: seq[int32] = @[]
+  var targetIdx = targetNode
+  while targetIdx >= 0:
+    targetPath.add targetIdx
+    targetIdx = tree.nodes[targetIdx].parent
+
+  currentPath.reverse()
+  targetPath.reverse()
+
+  var commonAncestor = -1
+  var commonAncestorIndex = -1
+  for i in 0..<min(currentPath.len, targetPath.len):
+    if currentPath[i] != targetPath[i]:
+      break
+    commonAncestorIndex = i
+    commonAncestor = currentPath[i]
+
+  if commonAncestor == -1:
+    return
+
+  var ops: seq[Operation] = @[]
+
+  # Undo everything until common ancestor
+  var lastUndoTransaction = TransactionId.default
+  while tree.current > commonAncestor:
+    var undoOp = self.undo()
+    if undoOp.isSome:
+      lastUndoTransaction = undoOp.get.transactionId
+      ops.add undoOp.get.op.clone()
+    else:
+      break
+
+  var lastRedoTransaction = TransactionId.default
+
+  # Redo everything until target node
+  if commonAncestorIndex + 1 < targetPath.len:
+    for pathIndex in (commonAncestorIndex + 1)..<targetPath.len:
+      let redoNode = tree.nodes[targetPath[pathIndex]]
+      let redoOp = self.redo(redoNode.transaction.id.some)
+      if redoOp.isSome:
+        lastRedoTransaction = redoOp.get.transactionId
+        ops.add redoOp.get.op.clone()
+      else:
+        break
+
+    return (lastRedoTransaction, true, ops).some
+
+  else:
+    return (lastUndoTransaction, false, ops).some
 
 proc dump*(self: Buffer): string =
   var startFullOffset = 0

@@ -1185,6 +1185,7 @@ func seekNextRune*[D](self: var RopeCursorT[D]) =
 
     if relOffset < chunk[].data.len:
       let size = chunk.chars.runeSize(relOffset)
+      assert relOffset + size <= chunk.data.len
       self.position.addSummary(TextSummary.init(chunk.chars[relOffset..<relOffset+size]), ())
       relOffset += size
       self.offsetOpt = (startPos[1] + relOffset).some

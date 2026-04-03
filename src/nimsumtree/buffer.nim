@@ -1501,8 +1501,8 @@ proc fragmentIdsForEdits(self: var Buffer, edits: openArray[Lamport]): seq[Locat
   func cmpFn(a, b: InsertionSlice): int =
     if a.insertionId == b.insertionId:
       if a.range.a == b.range.a:
-        return cmp(b.range.a, a.range.a)
-      return cmp(a.range.b, b.range.b)
+        return cmp(a.range.b, b.range.b)
+      return cmp(a.range.a, b.range.a)
     return cmp(a.insertionId, b.insertionId)
 
   insertionSlices.sort(cmpFn)
@@ -1652,6 +1652,9 @@ proc startTransaction*(self: var Buffer): TransactionId =
   return self.currentTransaction.id
 
 proc edit*[D, S](self: var Buffer, edits: openArray[tuple[range: Range[D], text: S]]): tuple[transaction: TransactionId, op: Operation] =
+  if edits.len == 0:
+    return
+
   defer:
     self.history.versions.add self.snapshot.version
 

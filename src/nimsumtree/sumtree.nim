@@ -174,7 +174,7 @@ proc checkInvariants[I](self: ArcNode[I], allowUnderflow: bool = true) =
   when defined(testing):
     template node: untyped = self.get
 
-    assert node.mSummaries.sum == node.mSummary, &"Summary doesn't match summaries: {self.pretty}"
+    assert node.mSummaries.sum(()) == node.mSummary, &"Summary doesn't match summaries: {self.pretty}"
 
     case node.kind
     of Internal:

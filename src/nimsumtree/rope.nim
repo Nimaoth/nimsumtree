@@ -94,8 +94,8 @@ template chars*(self: Chunk): openArray[char] = self.data.toOpenArray
 template chars*(self: ptr Chunk): openArray[char] = self.data.toOpenArray
 template chars*(self: Chunk, first, last: int): openArray[char] = self.data.toOpenArray(first, last)
 template chars*(self: ptr Chunk, first, last: int): openArray[char] = self.data.toOpenArray(first, last)
-template chars*(self: ChunkSlice): openArray[char] = self.chunk[].data.toOpenArray[self.range.a..<self.range.b]
-template chars*(self: ptr ChunkSlice): openArray[char] = self.chunk[].data.toOpenArray[self.range.a..<self.range.b]
+template chars*(self: ChunkSlice): openArray[char] = self.chunk[].data.toOpenArray(self.range.a, self.range.b - 1)
+template chars*(self: ptr ChunkSlice): openArray[char] = self.chunk[].data.toOpenArray(self.range.a, self.range.b - 1)
 func startPtr*(self: ChunkSlice): ptr char = self.chunk[].data[0].addr
 
 func `$`*(r: Chunk): string {.inline.} =
@@ -346,9 +346,6 @@ func init*(_: typedesc[TextSummary], x: openArray[char]): TextSummary =
       result.longestRow = result.lines.row
       result.longestRowChars = result.lastLineChars
 
-func init*(_: typedesc[TextSummary], x: string): TextSummary =
-  TextSummary.init(x.toOpenArray(0, x.high))
-
 func summary*(x: Chunk): TextSummary =
   TextSummary.init(x.chars)
 
@@ -518,7 +515,7 @@ func clipPoint*(self: Chunk, target: Point, bias: Bias): Point =
       continue
 
     let len = slice.b - slice.a + 1
-    template bytes: untyped = self.chars[slice]
+    template bytes: untyped = self.chars(slice.a.int, slice.b.int)
 
     var column = min(target.column.int, len)
     if column == 0 or column == len or (bytes[column - 1].int < 128 and bytes[column].int < 128):
@@ -1114,7 +1111,7 @@ func seekPrevRune*[D](self: var RopeCursorT[D]) =
 
     if relOffset > 0:
       relOffset = chunk.chars.runeStart(relOffset - 1)
-      self.position = startPos[0] + D.fromSummary(TextSummary.init(chunk.chars[0..<relOffset]), ())
+      self.position = startPos[0] + D.fromSummary(TextSummary.init(chunk.chars(0, relOffset - 1)), ())
       self.offsetOpt = (startPos[1] + relOffset).some
     else:
       if startPos[1] == 0:
@@ -1127,7 +1124,7 @@ func seekPrevRune*[D](self: var RopeCursorT[D]) =
       chunk = self.chunks.item.get
       assert chunk.data.len > 0
       relOffset = chunk.chars.runeStart(chunk[].data.len - 1)
-      self.position = self.chunks.startPos[0] + D.fromSummary(TextSummary.init(chunk.chars[0..<relOffset]), ())
+      self.position = self.chunks.startPos[0] + D.fromSummary(TextSummary.init(chunk.chars(0, relOffset - 1)), ())
       self.offsetOpt = (self.chunks.startPos[1] + relOffset).some
   else:
     if self.position == D.fromSummary(self.rope.summary, ()):
@@ -1150,7 +1147,7 @@ func seekPrevChar*[D](self: var RopeCursorT[D]) =
 
     if relOffset > 0:
       dec relOffset
-      self.position = startPos[0] + D.fromSummary(TextSummary.init(chunk.chars[0..<relOffset]), ())
+      self.position = startPos[0] + D.fromSummary(TextSummary.init(chunk.chars(0, relOffset - 1)), ())
       self.offsetOpt = (startPos[1] + relOffset).some
     else:
       if startPos[1] == 0:
@@ -1163,7 +1160,7 @@ func seekPrevChar*[D](self: var RopeCursorT[D]) =
       chunk = self.chunks.item.get
       assert chunk.data.len > 0
       relOffset = chunk[].data.len - 1
-      self.position = self.chunks.startPos[0] + D.fromSummary(TextSummary.init(chunk.chars[0..<relOffset]), ())
+      self.position = self.chunks.startPos[0] + D.fromSummary(TextSummary.init(chunk.chars(0, relOffset - 1)), ())
       self.offsetOpt = (self.chunks.startPos[1] + relOffset).some
   else:
     if self.position == D.fromSummary(self.rope.summary, ()):
@@ -1186,7 +1183,7 @@ func seekNextRune*[D](self: var RopeCursorT[D]) =
     if relOffset < chunk[].data.len:
       let size = chunk.chars.runeSize(relOffset)
       assert relOffset + size <= chunk.data.len
-      self.position.addSummary(TextSummary.init(chunk.chars[relOffset..<relOffset+size]), ())
+      self.position.addSummary(TextSummary.init(chunk.chars(relOffset, relOffset+size - 1)), ())
       relOffset += size
       self.offsetOpt = (startPos[1] + relOffset).some
 
@@ -1203,7 +1200,7 @@ func seekNextChar*[D](self: var RopeCursorT[D]) =
       chunk[].toOffset(self.position - startPos[0])
 
     if relOffset < chunk[].data.len:
-      self.position.addSummary(TextSummary.init(chunk.chars[relOffset..<relOffset+1]), ())
+      self.position.addSummary(TextSummary.init(chunk.chars(relOffset, relOffset)), ())
       relOffset += 1
       self.offsetOpt = (startPos[1] + relOffset).some
 
@@ -1397,7 +1394,7 @@ func biasTo*[D](self: var RopeCursorT[D], bias: Bias) =
 
     if changed:
       self.position = self.chunks.startPos[0]
-      self.position.addSummary(TextSummary.init(chunk.chars[0..<relOffset]), ())
+      self.position.addSummary(TextSummary.init(chunk.chars(0, relOffset - 1)), ())
       self.offsetOpt = (self.chunks.startPos[1] + relOffset).some
 
 func clip*[D](self: RopeSlice, position: D, bias: Bias): D =

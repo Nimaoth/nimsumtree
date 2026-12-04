@@ -116,7 +116,10 @@ func init*(_: typedesc[Point], row, column: uint32): Point {.inline.} =
   Point(row: row, column: column)
 
 func point*(row, column: int): Point {.inline.} =
-  Point(row: row.clamp(0, uint32.high.int).uint32, column: column.clamp(0, uint32.high.int).uint32)
+  when sizeof(int) > sizeof(uint32):
+    Point(row: row.clamp(0, uint32.high.int).uint32, column: column.clamp(0, uint32.high.int).uint32)
+  else:
+    Point(row: max(row, 0).uint32, column: max(column, 0).uint32)
 
 func point*(row, column: uint32): Point {.inline.} =
   Point(row: row, column: column)

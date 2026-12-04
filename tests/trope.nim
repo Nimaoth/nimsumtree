@@ -1,6 +1,15 @@
 import std/[unittest, unicode]
 import nimsumtree/[sumtree, rope]
 
+test "Point clamps integer coordinates":
+  check point(-1, 42) == Point(row: 0, column: 42)
+  check point(42, -1) == Point(row: 42, column: 0)
+  when sizeof(int) > sizeof(uint32):
+    check point(uint32.high.int, int.high) == Point(row: uint32.high, column: uint32.high)
+    check point(int.high, uint32.high.int) == Point(row: uint32.high, column: uint32.high)
+  else:
+    check point(int.high, int.high) == Point(row: int.high.uint32, column: int.high.uint32)
+
 test "Empty":
   check $Rope.new() == ""
   check $Rope.new("") == ""

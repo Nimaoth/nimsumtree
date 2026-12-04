@@ -934,21 +934,21 @@ proc edit*[I; C](self: var SumTree[I], edits: sink seq[Edit[I]], cx: C): seq[I] 
 
   return removed
 
-proc initCursor*[I](self {.byref.}: SumTree[I], D: typedesc): Cursor[I, D] {.noinit.} =
+proc initCursor*[I](self {.byref.}: SumTree[I], D: typedesc): Cursor[I, D] =
   result.node = self.root
   result.stack = newSeqOfCap[StackEntry[I, D]](self.height)
   result.position = D.default
   result.didSeek = false
   result.atEnd = self.root.isEmpty
 
-proc initCursor*[I, D](self {.byref.}: SumTree[I], init: D): Cursor[I, D] {.noinit.} =
+proc initCursor*[I, D](self {.byref.}: SumTree[I], init: D): Cursor[I, D] =
   result.node = self.root
   result.stack = newSeqOfCap[StackEntry[I, D]](self.height)
   result.position = init
   result.didSeek = false
   result.atEnd = self.root.isEmpty
 
-proc initCursor*[I](self {.byref.}: SumTree[I]): Cursor[I, tuple[]] {.noinit.} =
+proc initCursor*[I](self {.byref.}: SumTree[I]): Cursor[I, tuple[]] =
   result.node = self.root
   result.stack = newSeqOfCap[StackEntry[I, tuple[]]](self.height)
   result.position = ()

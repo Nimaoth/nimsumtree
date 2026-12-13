@@ -187,7 +187,8 @@ func columns*(d: PointDiff): int {.inline.} = d.a.column.int - d.b.column.int
 converter toPoint*(diff: PointDiff): Point =
   assert diff.a >= diff.b
   if diff.rows == 0:
-    Point(row: 0, column: diff.columns.uint32)
+    # Columns may be uint32.high (end of line), which doesn't fit into a 32-bit int.
+    Point(row: 0, column: diff.a.column - diff.b.column)
   else:
     Point(row: diff.rows.uint32, column: diff.a.column)
 
@@ -204,7 +205,7 @@ func `+`*(point: Point, diff: PointDiff): Point =
     result.row = (point.row.int + diff.rows).uint32
 
     if diff.rows == 0:
-      result.column = (point.column.int + diff.columns).uint32
+      result.column = point.column + diff.a.column - diff.b.column
     elif diff.rows > 0:
       result.column = diff.a.column + (point.column - diff.b.column)
 
@@ -221,7 +222,7 @@ func `+`*(point: Point, diff: PointDiff): Point =
     result.row = (point.row.int + diff.rows).uint32
 
     if diff.rows == 0:
-      result.column = (point.column.int + diff.columns).uint32
+      result.column = point.column + diff.a.column - diff.b.column
     elif diff.rows > 0:
       result.column = diff.a.column + (point.column - diff.b.column)
     else:

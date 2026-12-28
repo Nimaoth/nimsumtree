@@ -146,8 +146,37 @@ func new*[T](_: typedesc[Arc[T]], default: sink T): Arc[T] =
     {.cast(noSideEffect).}:
       inc activeArcs
 
-func new*[T](A: typedesc[Arc[T]]): Arc[T] = A.new(T.default)
-func new*(A: typedesc[Arc], T: typedesc): Arc[T] = A.new(T.default)
+func new*[T](A: typedesc[Arc[T]]): Arc[T] =
+  {.cast(noSideEffect).}:
+    result.data = cast[ptr ArcData[T]](allocShared0(sizeof(ArcData[T])))
+  result.data[].count.store(1.uint64)
+
+  {.cast(noSideEffect).}:
+    arcCount.inc
+    when debugCustomArcId or debugCustomArc:
+      inc idCounter
+      when debugCustomArc:
+        debugEcho "Arc.new _", idCounter
+      result.data[].id = idCounter
+  when debugCustomArcLeaks:
+    {.cast(noSideEffect).}:
+      inc activeArcs
+
+func new*(A: typedesc[Arc], T: typedesc): Arc[T] =
+  {.cast(noSideEffect).}:
+    result.data = cast[ptr ArcData[T]](allocShared0(sizeof(ArcData[T])))
+  result.data[].count.store(1.uint64)
+
+  {.cast(noSideEffect).}:
+    arcCount.inc
+    when debugCustomArcId or debugCustomArc:
+      inc idCounter
+      when debugCustomArc:
+        debugEcho "Arc.new _", idCounter
+      result.data[].id = idCounter
+  when debugCustomArcLeaks:
+    {.cast(noSideEffect).}:
+      inc activeArcs
 
 func clone*[T](a {.byref.}: Arc[T]): Arc[T] =
   assert a.data != nil
